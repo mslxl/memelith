@@ -3,11 +3,15 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use image::{DynamicImage, ImageFormat as DecodedImageFormat, ImageReader};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -17,6 +21,10 @@ use crate::{
     ImageSemantics, ImageType, Meme, MemeContent, MemeImage, MemeMotion, MemePack, MemeText,
     MotionFormat, NewMeme, NewMemeContent, NewMemeFromCollector, NewMemePack, NewTag, Result,
     SimilarMemeImage, Tag, UpdateImageSemantics, UpdateMemeMetadata, UpdateMemePack,
+};
+use crate::{
+    database_connection::{Connection, ConnectionAccess, Transaction},
+    database_maintenance::Maintenance,
 };
 
 const SCHEMA_VERSION: i64 = 6;
@@ -28,12 +36,22 @@ const STAGING_DIRECTORY: &str = ".staging";
 pub const COLLECTOR_DUPLICATE_MAX_COSINE_DISTANCE: f32 = 0.05;
 pub const SEMANTIC_MIN_SIMILARITY: f32 = 0.25;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatabaseOpenStage {
+    PreparingStorage,
+    CreatingBackup,
+    Initializing,
+    Recovering,
+    Cleaning,
+}
+
 pub struct MemeDatabase {
     storage_root: PathBuf,
     database_path: PathBuf,
     connection: Connection,
     embedding_provider: Box<dyn EmbeddingProvider>,
     embedding_dimension: usize,
+    maintenance: Maintenance,
 }
 
 impl std::fmt::Debug for MemeDatabase {
@@ -53,6 +71,14 @@ impl MemeDatabase {
         storage_root: impl AsRef<Path>,
         embedding_provider: impl EmbeddingProvider + 'static,
     ) -> Result<Self> {
+        Self::open_with_progress(storage_root, embedding_provider, |_| {})
+    }
+
+    pub fn open_with_progress(
+        storage_root: impl AsRef<Path>,
+        embedding_provider: impl EmbeddingProvider + 'static,
+        mut progress: impl FnMut(DatabaseOpenStage),
+    ) -> Result<Self> {
         let model_id = embedding_provider.model_id().trim();
         if model_id.is_empty() {
             return Err(Error::EmptyEmbeddingModelId);
@@ -62,6 +88,7 @@ impl MemeDatabase {
             return Err(Error::EmptyEmbeddingDimension);
         }
 
+        progress(DatabaseOpenStage::PreparingStorage);
         let requested_root = storage_root.as_ref();
         if requested_root.exists() && !requested_root.is_dir() {
             return Err(Error::InvalidStorageRoot(requested_root.to_path_buf()));
@@ -72,9 +99,17 @@ impl MemeDatabase {
         fs::create_dir_all(storage_root.join(STAGING_DIRECTORY))?;
 
         let database_path = storage_root.join(DATABASE_FILENAME);
+        let existed = database_path.try_exists()?;
         let mut connection = Connection::open(&database_path)?;
+        let maintenance = Maintenance::new(&storage_root);
+        if existed {
+            progress(DatabaseOpenStage::CreatingBackup);
+            maintenance.snapshot(&connection)?;
+        }
+        progress(DatabaseOpenStage::Initializing);
         configure_connection(&connection)?;
         initialize_database(&mut connection, model_id, embedding_dimension)?;
+        connection.allow_checkpoint_on_close()?;
 
         let database = Self {
             storage_root,
@@ -82,10 +117,18 @@ impl MemeDatabase {
             connection,
             embedding_provider: Box::new(embedding_provider),
             embedding_dimension,
+            maintenance,
         };
+        progress(DatabaseOpenStage::Recovering);
         database.recover_interrupted_semantic_jobs()?;
+        if !existed {
+            progress(DatabaseOpenStage::CreatingBackup);
+            database.maintenance.snapshot(&database.connection)?;
+        }
+        progress(DatabaseOpenStage::Cleaning);
         database.clean_staging_directory()?;
         database.collect_orphaned_media()?;
+        database.maintenance.prune_quarantine()?;
         Ok(database)
     }
 
@@ -105,6 +148,14 @@ impl MemeDatabase {
 
     pub fn database_path(&self) -> &Path {
         &self.database_path
+    }
+
+    pub fn run_maintenance(&self) -> Result<()> {
+        self.maintenance.run(&self.connection)
+    }
+
+    pub fn access_suspended(&self) -> bool {
+        self.connection.failure_flag().load(Ordering::Acquire)
     }
 
     pub fn set_manual_image_types(&mut self, selections: &[(Uuid, ImageType)]) -> Result<()> {
@@ -722,8 +773,10 @@ impl MemeDatabase {
         let mut items_map = std::collections::HashMap::<Uuid, ImageSemantics>::new();
         let mut order = Vec::new();
 
-        let params: Vec<&dyn rusqlite::ToSql> =
-            params_vec.iter().map(|value| &**value as &dyn rusqlite::ToSql).collect();
+        let params: Vec<&dyn rusqlite::ToSql> = params_vec
+            .iter()
+            .map(|value| &**value as &dyn rusqlite::ToSql)
+            .collect();
         let rows = stmt.query_map(params.as_slice(), |row| {
             let content_id = uuid_from_column(row, 0)?;
 
@@ -751,7 +804,8 @@ impl MemeDatabase {
                     prompt_version: row.get(11).unwrap(),
                     embedding_provider: row.get(12).unwrap(),
                     embedding_model: row.get(13).unwrap(),
-                    embedding_dimension: row.get::<_, Option<i64>>(14)
+                    embedding_dimension: row
+                        .get::<_, Option<i64>>(14)
                         .unwrap_or(None)
                         .and_then(|v| usize::try_from(v).ok()),
                     text_hash: row.get(15).unwrap(),
@@ -769,13 +823,14 @@ impl MemeDatabase {
 
             // If this row has history data, append it
             if let Some(from_cat) = row.get::<_, Option<String>>(24)? {
-                item.reclassification_history.push(crate::CategoryReclassification {
-                    from_category: from_cat,
-                    to_category: row.get(25)?,
-                    reason: row.get(26)?,
-                    status: row.get(27)?,
-                    at: row.get(28)?,
-                });
+                item.reclassification_history
+                    .push(crate::CategoryReclassification {
+                        from_category: from_cat,
+                        to_category: row.get(25)?,
+                        reason: row.get(26)?,
+                        status: row.get(27)?,
+                        at: row.get(28)?,
+                    });
             }
 
             Ok(())
@@ -785,7 +840,10 @@ impl MemeDatabase {
         rows.collect::<std::result::Result<Vec<_>, _>>()?;
 
         // Return items in original order
-        Ok(order.into_iter().filter_map(|id| items_map.remove(&id)).collect())
+        Ok(order
+            .into_iter()
+            .filter_map(|id| items_map.remove(&id))
+            .collect())
     }
 
     pub fn rebuild_pending_semantics(&mut self) -> Result<usize> {
@@ -1817,8 +1875,11 @@ impl MemeDatabase {
         let description_embedding =
             self.embed_optional_text("Meme description", description.as_deref())?;
         let contents = self.prepare_contents(input.contents)?;
-        let mut pending_files =
-            PendingFiles::stage(&self.storage_root.join(STAGING_DIRECTORY), &contents)?;
+        let mut pending_files = PendingFiles::stage(
+            &self.storage_root.join(STAGING_DIRECTORY),
+            &contents,
+            self.connection.failure_flag().clone(),
+        )?;
         let id = Uuid::new_v4();
 
         let transaction = self.connection.transaction()?;
@@ -2040,8 +2101,11 @@ impl MemeDatabase {
         }
         let old_media = self.media_paths_for_meme(id)?;
         let contents = self.prepare_contents(contents)?;
-        let mut pending_files =
-            PendingFiles::stage(&self.storage_root.join(STAGING_DIRECTORY), &contents)?;
+        let mut pending_files = PendingFiles::stage(
+            &self.storage_root.join(STAGING_DIRECTORY),
+            &contents,
+            self.connection.failure_flag().clone(),
+        )?;
 
         let transaction = self.connection.transaction()?;
         transaction.execute(
@@ -2332,10 +2396,12 @@ impl MemeDatabase {
     }
 
     fn collect_prepared_content(&mut self, content: PreparedContent) -> Result<CollectorItem> {
+        self.connection.ensure_healthy()?;
         let id = content.id();
         let mut pending_files = PendingFiles::stage(
             &self.storage_root.join(STAGING_DIRECTORY),
             std::slice::from_ref(&content),
+            self.connection.failure_flag().clone(),
         )?;
         let transaction = self
             .connection
@@ -2357,7 +2423,7 @@ impl MemeDatabase {
     }
 
     fn recheck_collector_duplicate(
-        connection: &Connection,
+        connection: &impl ConnectionAccess,
         embedding_dimension: usize,
         row: &RawCollectorItem,
     ) -> Result<Option<DetectedDuplicate>> {
@@ -2377,7 +2443,7 @@ impl MemeDatabase {
     }
 
     fn find_collector_duplicate(
-        connection: &Connection,
+        connection: &impl ConnectionAccess,
         embedding_dimension: usize,
         kind: &str,
         content_hash: &[u8],
@@ -2423,7 +2489,7 @@ impl MemeDatabase {
     }
 
     fn find_hash_duplicate(
-        connection: &Connection,
+        connection: &impl ConnectionAccess,
         kind: &str,
         content_hash: &[u8],
         collector_predecessor_of: Option<Uuid>,
@@ -2476,7 +2542,7 @@ impl MemeDatabase {
     }
 
     fn duplicate_candidates(
-        connection: &Connection,
+        connection: &impl ConnectionAccess,
         kind: &str,
         collector_predecessor_of: Option<Uuid>,
     ) -> Result<Vec<DuplicateCandidate>> {
@@ -2532,6 +2598,7 @@ impl MemeDatabase {
     }
 
     fn prepare_content(&mut self, content: NewMemeContent) -> Result<PreparedContent> {
+        self.connection.ensure_healthy()?;
         let id = Uuid::new_v4();
         match content {
             NewMemeContent::Text { text } => {
@@ -2769,16 +2836,12 @@ impl MemeDatabase {
     }
 
     fn clean_staging_directory(&self) -> Result<()> {
+        self.connection.ensure_healthy()?;
         let staging = self.storage_root.join(STAGING_DIRECTORY);
-        for entry in fs::read_dir(staging)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-        }
-        Ok(())
+        let paths = fs::read_dir(staging)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.maintenance.quarantine(&paths)
     }
 
     fn collect_orphaned_media(&self) -> Result<()> {
@@ -2799,6 +2862,7 @@ impl MemeDatabase {
                 .collect::<std::result::Result<HashSet<_>, _>>()?
         };
         let media_directory = self.storage_root.join(MEDIA_DIRECTORY);
+        let mut orphans = Vec::new();
         for entry in fs::read_dir(media_directory)? {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
@@ -2810,10 +2874,20 @@ impl MemeDatabase {
             })?;
             let relative = format!("{MEDIA_DIRECTORY}/{filename}");
             if !referenced.contains(&relative) {
-                fs::remove_file(entry.path())?;
+                orphans.push(entry.path());
             }
         }
-        Ok(())
+        self.maintenance.quarantine(&orphans)
+    }
+}
+
+impl Drop for MemeDatabase {
+    fn drop(&mut self) {
+        if !self.access_suspended()
+            && let Err(error) = self.maintenance.snapshot_if_changed(&self.connection)
+        {
+            eprintln!("Memelith 关闭前备份失败：{error}");
+        }
     }
 }
 
@@ -2822,9 +2896,9 @@ fn configure_connection(connection: &Connection) -> Result<()> {
     connection.busy_timeout(Duration::from_secs(5))?;
     let journal_mode: String =
         connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
+    if !journal_mode.eq_ignore_ascii_case("wal") && !journal_mode.eq_ignore_ascii_case("delete") {
         return Err(Error::InvalidDatabase(format!(
-            "SQLite refused WAL journal mode and returned `{journal_mode}`"
+            "SQLite returned an unsupported journal mode: `{journal_mode}`"
         )));
     }
     Ok(())
@@ -3178,7 +3252,7 @@ fn migrate_schema_v5_to_v6(connection: &mut Connection) -> Result<()> {
 }
 
 fn validate_database_metadata(
-    connection: &Connection,
+    connection: &impl ConnectionAccess,
     model_id: &str,
     embedding_dimension: usize,
 ) -> Result<()> {
@@ -3470,7 +3544,7 @@ impl DuplicateDatabaseValues {
 }
 
 fn update_collector_duplicate(
-    connection: &Connection,
+    connection: &impl ConnectionAccess,
     item_id: Uuid,
     duplicate: Option<&DetectedDuplicate>,
     dismissed: bool,
@@ -3505,7 +3579,7 @@ fn duplicate_source_to_database_str(source: CollectorDuplicateSource) -> &'stati
 }
 
 fn attach_prepared_tags(
-    connection: &Connection,
+    connection: &impl ConnectionAccess,
     meme_id: Uuid,
     tags: &[PreparedTag],
 ) -> Result<()> {
@@ -3645,13 +3719,19 @@ struct PendingFile {
 struct PendingFiles {
     files: Vec<PendingFile>,
     active: bool,
+    database_failed: Arc<AtomicBool>,
 }
 
 impl PendingFiles {
-    fn stage(staging_directory: &Path, contents: &[PreparedContent]) -> Result<Self> {
+    fn stage(
+        staging_directory: &Path,
+        contents: &[PreparedContent],
+        database_failed: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let mut pending = Self {
             files: Vec::new(),
             active: true,
+            database_failed,
         };
         for content in contents {
             match content {
@@ -3752,7 +3832,8 @@ impl PendingFiles {
 
 impl Drop for PendingFiles {
     fn drop(&mut self) {
-        if !self.active {
+        // A damaged database may still reference promoted media needed for recovery.
+        if !self.active || self.database_failed.load(Ordering::Acquire) {
             return;
         }
         for file in &self.files {
@@ -3809,7 +3890,11 @@ fn map_raw_collector_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCollec
 }
 
 impl RawCollectorItem {
-    fn into_domain(self, connection: &Connection, storage_root: &Path) -> Result<CollectorItem> {
+    fn into_domain(
+        self,
+        connection: &impl ConnectionAccess,
+        storage_root: &Path,
+    ) -> Result<CollectorItem> {
         let id = self.id;
         let content = RawContent {
             id,
@@ -3901,7 +3986,7 @@ fn collector_item_into_meme_content(item: CollectorItem) -> MemeContent {
 }
 
 fn collector_duplicate_from_raw(
-    connection: &Connection,
+    connection: &impl ConnectionAccess,
     item_id: Uuid,
     kind: Option<String>,
     target_source: Option<String>,
@@ -4330,7 +4415,7 @@ fn path_to_database_string(path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn ensure_exists(connection: &Connection, table: &str, id: Uuid) -> Result<bool> {
+fn ensure_exists(connection: &impl ConnectionAccess, table: &str, id: Uuid) -> Result<bool> {
     let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
     connection
         .query_row(&sql, [id.to_string()], |row| row.get(0))
@@ -4338,7 +4423,7 @@ fn ensure_exists(connection: &Connection, table: &str, id: Uuid) -> Result<bool>
 }
 
 fn insert_tag_association(
-    connection: &Connection,
+    connection: &impl ConnectionAccess,
     table: &'static str,
     owner_column: &'static str,
     target: &'static str,
@@ -4371,7 +4456,7 @@ fn insert_tag_association(
 }
 
 fn delete_tag_association(
-    connection: &Connection,
+    connection: &impl ConnectionAccess,
     table: &'static str,
     owner_column: &'static str,
     target: &'static str,

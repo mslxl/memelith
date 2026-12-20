@@ -3647,6 +3647,7 @@ name = "memelith-core"
 version = "0.0.1-beta"
 dependencies = [
  "image",
+ "libc",
  "memelith-clip",
  "rusqlite",
  "serde_json",

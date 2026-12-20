@@ -1,0 +1,9 @@
+version: '3'
+
+set: [errexit, nounset, pipefail]
+
+tasks:
+  app:
+    desc: Build and sign the native macOS application bundle.
+    cmds:
+      - nix develop --command scripts/package-macos.sh

@@ -42,6 +42,7 @@
           pkgs.macdylibbundler
           pkgs.cargo-tauri
           pkgs.ffmpeg
+          pkgs.go-task
         ];
       in
       {

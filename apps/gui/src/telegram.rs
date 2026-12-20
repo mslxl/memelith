@@ -191,6 +191,7 @@ struct BotState {
     api: TelegramApi,
     database: SharedDatabase,
     storage_root: PathBuf,
+    temporary_directory: tempfile::TempDir,
     status: mpsc::Sender<TelegramBotStatus>,
     stopping: AtomicBool,
     syncing_sticker_sets: Mutex<HashSet<String>>,
@@ -480,10 +481,15 @@ fn run_bot(
         .map_err(|_| TelegramError::Api("database lock was poisoned".to_owned()))?
         .storage_root()
         .to_path_buf();
+    // Transient media stay local because cloud-backed storage roots can make direct writes time out.
+    let temporary_directory = tempfile::Builder::new()
+        .prefix("memelith-telegram-")
+        .tempdir()?;
     let state = Arc::new(BotState {
         api,
         database,
         storage_root,
+        temporary_directory,
         status: status.clone(),
         stopping: AtomicBool::new(false),
         syncing_sticker_sets: Mutex::new(HashSet::new()),
@@ -1364,8 +1370,7 @@ fn handle_media(
             "不支持 Telegram 媒体格式：{description}"
         )));
     }
-    let incoming_directory = state.storage_root.join(".telegram/incoming");
-    fs::create_dir_all(&incoming_directory)?;
+    let incoming_directory = state.temporary_directory.path();
     let extension = image_extension.unwrap_or_else(|| {
         motion_extension(motion_format.expect("media format was validated above"))
     });

@@ -11,24 +11,25 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
     AnyElement, App, Application, Bounds, BoxShadow, Context, Corner, DevicePixels, Div, Element,
     ElementId, Entity, Focusable, FontWeight, GlobalElementId, InspectorElementId, KeyBinding,
-    LayoutId, ListSizingBehavior, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point,
-    PromptButton, PromptLevel, ScrollStrategy, SharedString, Stateful, Style, StyleRefinement,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowOptions, actions, anchored, deferred, div, hsla, img, linear_color_stop, linear_gradient,
-    point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    LayoutId, ListSizingBehavior, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
+    Pixels, Point, PromptButton, PromptLevel, ScrollStrategy, SharedString, Stateful, Style,
+    StyleRefinement, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowOptions, actions, anchored, deferred, div, hsla, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba, size,
+    uniform_list,
 };
 use input::{TextChanged, TextInput};
 use memelith_clip::{ClipModel, ExecutionPolicy};
 use memelith_core::{
-    APPLICATION_NAME, CollectorContent, CollectorDuplicate, CollectorItem, ImageType, Meme,
-    MemeContent, MemeDatabase, MemePack, NewMeme, NewMemeContent, NewMemeFromCollector,
-    NewMemePack, NewTag, SemanticMemeMatch, SimilarMemeImage, Tag,
+    APPLICATION_NAME, CollectorContent, CollectorDuplicate, CollectorItem, DatabaseOpenStage,
+    ImageType, Meme, MemeContent, MemeDatabase, MemePack, NewMeme, NewMemeContent,
+    NewMemeFromCollector, NewMemePack, NewTag, SemanticMemeMatch, SimilarMemeImage, Tag,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -537,6 +538,68 @@ enum ModelSetupMessage {
     Finished(Result<model_download::InstalledModels, String>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StorageOpenPhase {
+    LoadingModel,
+    Database(DatabaseOpenStage),
+    LoadingLibrary,
+}
+
+impl From<DatabaseOpenStage> for StorageOpenPhase {
+    fn from(stage: DatabaseOpenStage) -> Self {
+        Self::Database(stage)
+    }
+}
+
+impl StorageOpenPhase {
+    fn fraction(self) -> f32 {
+        match self {
+            Self::LoadingModel => 0.08,
+            Self::Database(DatabaseOpenStage::PreparingStorage) => 0.16,
+            Self::Database(DatabaseOpenStage::CreatingBackup) => 0.32,
+            Self::Database(DatabaseOpenStage::Initializing) => 0.50,
+            Self::Database(DatabaseOpenStage::Recovering) => 0.66,
+            Self::Database(DatabaseOpenStage::Cleaning) => 0.80,
+            Self::LoadingLibrary => 0.94,
+        }
+    }
+
+    fn status(self) -> &'static str {
+        match self {
+            Self::LoadingModel => "正在加载本地模型",
+            Self::Database(DatabaseOpenStage::PreparingStorage) => "正在检查存储位置",
+            Self::Database(DatabaseOpenStage::CreatingBackup) => "正在创建数据库保护快照",
+            Self::Database(DatabaseOpenStage::Initializing) => "正在配置并迁移数据库",
+            Self::Database(DatabaseOpenStage::Recovering) => "正在恢复中断任务",
+            Self::Database(DatabaseOpenStage::Cleaning) => "正在清理暂存和孤立媒体",
+            Self::LoadingLibrary => "正在读取资料库",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::LoadingModel => "准备 CLIP 模型，用于图片特征和语义搜索。",
+            Self::Database(DatabaseOpenStage::PreparingStorage) => {
+                "确认数据库、媒体目录和临时目录可用。"
+            }
+            Self::Database(DatabaseOpenStage::CreatingBackup) => {
+                "复制一份独立的数据库快照到 .backups。"
+            }
+            Self::Database(DatabaseOpenStage::Initializing) => {
+                "优先启用 WAL；存储不支持时自动使用 DELETE。"
+            }
+            Self::Database(DatabaseOpenStage::Recovering) => "检查语义处理队列和未完成任务。",
+            Self::Database(DatabaseOpenStage::Cleaning) => "把可恢复文件移入隔离区，避免直接删除。",
+            Self::LoadingLibrary => "载入 Meme、标签和 Collector 内容。",
+        }
+    }
+}
+
+enum StorageOpenMessage {
+    Progress(StorageOpenPhase),
+    Finished(Result<OpenedLibrary, String>),
+}
+
 struct ImageAnalysisResult {
     path: PathBuf,
     result: Result<Vec<SimilarMemeImage>, String>,
@@ -690,7 +753,8 @@ struct MemelithView {
     semantic_selected_items: HashSet<Uuid>,
     semantic_rebuild_pending: bool,
     notice: Option<Notice>,
-    opening_storage: bool,
+    opening_storage: Option<StorageOpenPhase>,
+    storage_open_started: Option<Instant>,
     analyzing_images: bool,
     detecting_characters: bool,
     collecting: bool,
@@ -820,7 +884,8 @@ impl MemelithView {
             semantic_selected_items: HashSet::new(),
             semantic_rebuild_pending: false,
             notice: None,
-            opening_storage: false,
+            opening_storage: None,
+            storage_open_started: None,
             analyzing_images: false,
             detecting_characters: false,
             collecting: false,
@@ -882,7 +947,75 @@ impl MemelithView {
             view.notice = Some(Notice::Error(format!("无法读取 Telegram 设置：{error}")));
         }
         view.start_model_setup(cx);
+        view.observe_database_maintenance(cx);
         view
+    }
+
+    fn observe_database_maintenance(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut previous_error = None;
+            let mut previous_database = std::sync::Weak::new();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let database = match this.update(cx, |view, _| view.database.clone()) {
+                    Ok(Some(database)) => database,
+                    Ok(None) => continue,
+                    Err(_) => return,
+                };
+                let current_database = Arc::downgrade(&database);
+                if !previous_database.ptr_eq(&current_database) {
+                    previous_error = None;
+                    previous_database = current_database;
+                }
+                let handle = database.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let database = handle.lock().map_err(|_| "数据库锁已损坏".to_owned())?;
+                        let result = database
+                            .run_maintenance()
+                            .map_err(|error| error.to_string());
+                        Ok::<_, String>((result, database.access_suspended()))
+                    })
+                    .await;
+                let (result, suspended) = match result {
+                    Ok(result) => result,
+                    Err(error) => (Err(error), true),
+                };
+                let error = result.err();
+                if error == previous_error {
+                    continue;
+                }
+                previous_error = error.clone();
+                if this
+                    .update(cx, |view, cx| {
+                        if !view
+                            .database
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &database))
+                        {
+                            return;
+                        }
+                        if suspended {
+                            view.request_telegram_stop();
+                            view.semantic_job_queue.clear();
+                            view.semantic_rebuild_pending = false;
+                        }
+                        if let Some(error) = error {
+                            view.notice =
+                                Some(Notice::Error(format!("数据库保护或备份失败：{error}")));
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     fn start_model_setup(&mut self, cx: &mut Context<Self>) {
@@ -1108,86 +1241,157 @@ impl MemelithView {
             cx.notify();
             return;
         };
-        if self.opening_storage {
+        if self.opening_storage.is_some() {
             self.notice = Some(Notice::Info("正在打开存储位置".to_owned()));
             cx.notify();
             return;
         }
         self.stop_telegram_bot();
-        self.opening_storage = true;
+        self.opening_storage = Some(StorageOpenPhase::LoadingModel);
+        self.storage_open_started = Some(Instant::now());
         self.notice = None;
         cx.notify();
 
+        let model_directory = models.clip_directory;
+        let (sender, receiver) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("memelith-open-storage".to_owned())
+            .spawn(move || {
+                let result = open_library(&path, &model_directory, |phase| {
+                    let _ = sender.send(StorageOpenMessage::Progress(phase));
+                })
+                .map_err(|error| error.to_string());
+                let _ = sender.send(StorageOpenMessage::Finished(result));
+            });
+        match thread {
+            Ok(_) => self.observe_storage_open(receiver, persist, cx),
+            Err(error) => {
+                self.opening_storage = None;
+                self.storage_open_started = None;
+                self.notice = Some(Notice::Error(format!("无法启动存储位置打开线程：{error}")));
+                cx.notify();
+            }
+        }
+    }
+
+    fn observe_storage_open(
+        &self,
+        receiver: mpsc::Receiver<StorageOpenMessage>,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let model_directory = models.clip_directory;
-            let result = cx
-                .background_executor()
-                .spawn(async move { open_library(&path, &model_directory) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(opened) => {
-                        let canonical_root = opened
-                            .database
-                            .lock()
-                            .ok()
-                            .map(|database| database.storage_root().to_path_buf());
-                        if let Some(canonical_root) = canonical_root {
-                            view.database = Some(opened.database);
-                            view.semantic_jobs_running = false;
-                            view.semantic_job_progress = (0, 0);
-                            view.semantic_job_queue.clear();
-                            view.semantic_items.clear();
-                            view.semantic_editing = None;
-                            view.start_semantic_rebuild(cx);
-                            view.waifu_sensor = None;
-                            view.storage_root = Some(canonical_root.clone());
-                            view.inbox_id = Some(opened.inbox_id);
-                            view.memes = opened.memes;
-                            view.meme_tags = opened.meme_tags;
-                            view.meme_packs = opened.meme_packs;
-                            view.pack_names = opened.pack_names;
-                            view.tags = opened.tags;
-                            view.collector_items = opened.collector_items;
-                            view.all_offset = view.memes.len();
-                            view.all_has_more = opened.memes_has_more;
-                            view.collector_offset = view.collector_items.len();
-                            view.collector_has_more = opened.collector_has_more;
-                            view.all_loading_more = false;
-                            view.collector_loading_more = false;
-                            view.collector_refresh_pending = false;
-                            view.selected_collector_items.clear();
-                            view.collector_context_menu = None;
-                            view.reset_add_form(cx);
-                            view.collector_text_input
-                                .update(cx, |input, cx| input.reset(cx));
-                            view.meme_search_input
-                                .update(cx, |input, cx| input.reset(cx));
-                            view.page = Page::All;
-                            if persist {
-                                view.notice = match settings::save_storage_root(&canonical_root) {
-                                    Ok(()) => Some(Notice::Success("存储位置已更新".to_owned())),
-                                    Err(error) => Some(Notice::Error(format!(
-                                        "存储已打开，但无法记住该位置：{error}"
-                                    ))),
-                                };
+            loop {
+                loop {
+                    match receiver.try_recv() {
+                        Ok(StorageOpenMessage::Progress(phase)) => {
+                            if this
+                                .update(cx, |view, cx| {
+                                    view.opening_storage = Some(phase);
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                return;
                             }
-                        } else {
-                            view.notice = Some(Notice::Error("数据库锁已损坏".to_owned()));
+                        }
+                        Ok(StorageOpenMessage::Finished(result)) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.apply_storage_open_result(result, persist, cx);
+                            });
+                            return;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.opening_storage = None;
+                                view.storage_open_started = None;
+                                view.notice =
+                                    Some(Notice::Error("打开存储位置的线程意外结束".to_owned()));
+                                cx.notify();
+                            });
+                            return;
                         }
                     }
-                    Err(error) => {
-                        view.notice = Some(Notice::Error(error.to_string()));
-                    }
                 }
-                if view.database.is_some() {
-                    view.start_telegram_bot(cx);
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
                 }
-                view.opening_storage = false;
-                cx.notify();
-            });
+            }
         })
         .detach();
+    }
+
+    fn apply_storage_open_result(
+        &mut self,
+        result: Result<OpenedLibrary, String>,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(opened) => {
+                let canonical_root = opened
+                    .database
+                    .lock()
+                    .ok()
+                    .map(|database| database.storage_root().to_path_buf());
+                if let Some(canonical_root) = canonical_root {
+                    self.database = Some(opened.database);
+                    self.semantic_jobs_running = false;
+                    self.semantic_job_progress = (0, 0);
+                    self.semantic_job_queue.clear();
+                    self.semantic_items.clear();
+                    self.semantic_editing = None;
+                    self.start_semantic_rebuild(cx);
+                    self.waifu_sensor = None;
+                    self.storage_root = Some(canonical_root.clone());
+                    self.inbox_id = Some(opened.inbox_id);
+                    self.memes = opened.memes;
+                    self.meme_tags = opened.meme_tags;
+                    self.meme_packs = opened.meme_packs;
+                    self.pack_names = opened.pack_names;
+                    self.tags = opened.tags;
+                    self.collector_items = opened.collector_items;
+                    self.all_offset = self.memes.len();
+                    self.all_has_more = opened.memes_has_more;
+                    self.collector_offset = self.collector_items.len();
+                    self.collector_has_more = opened.collector_has_more;
+                    self.all_loading_more = false;
+                    self.collector_loading_more = false;
+                    self.collector_refresh_pending = false;
+                    self.selected_collector_items.clear();
+                    self.collector_context_menu = None;
+                    self.reset_add_form(cx);
+                    self.collector_text_input
+                        .update(cx, |input, cx| input.reset(cx));
+                    self.meme_search_input
+                        .update(cx, |input, cx| input.reset(cx));
+                    self.page = Page::All;
+                    if persist {
+                        self.notice = match settings::save_storage_root(&canonical_root) {
+                            Ok(()) => Some(Notice::Success("存储位置已更新".to_owned())),
+                            Err(error) => Some(Notice::Error(format!(
+                                "存储已打开，但无法记住该位置：{error}"
+                            ))),
+                        };
+                    }
+                } else {
+                    self.notice = Some(Notice::Error("数据库锁已损坏".to_owned()));
+                }
+            }
+            Err(error) => {
+                self.notice = Some(Notice::Error(error));
+            }
+        }
+        if self.database.is_some() {
+            self.start_telegram_bot(cx);
+        }
+        self.opening_storage = None;
+        self.storage_open_started = None;
+        cx.notify();
     }
 
     fn stop_telegram_bot(&mut self) {
@@ -2544,7 +2748,8 @@ impl MemelithView {
         self.semantic_loading_more = false;
 
         // Scroll to top
-        self.semantic_scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        self.semantic_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
 
         // Load first page
         self.load_more_semantic_items(cx);
@@ -2818,14 +3023,18 @@ impl MemelithView {
         // Schedule the actual rebuild after a 2-second delay
         cx.spawn(async move |this, cx| {
             // Wait 2 seconds
-            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
 
             // Check if rebuild is still pending
-            let should_rebuild = this.update(cx, |view, _| {
-                let pending = view.semantic_rebuild_pending;
-                view.semantic_rebuild_pending = false;
-                pending
-            }).unwrap_or(false);
+            let should_rebuild = this
+                .update(cx, |view, _| {
+                    let pending = view.semantic_rebuild_pending;
+                    view.semantic_rebuild_pending = false;
+                    pending
+                })
+                .unwrap_or(false);
 
             if should_rebuild {
                 let _ = this.update(cx, |view, cx| {
@@ -2974,13 +3183,14 @@ impl MemelithView {
                                 _ => "全部状态",
                             })
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.semantic_status_filter = match view.semantic_status_filter.as_deref() {
-                                    None => Some("pending".to_owned()),
-                                    Some("pending") => Some("done".to_owned()),
-                                    Some("done") => Some("failed".to_owned()),
-                                    Some("failed") => None,
-                                    _ => None,
-                                };
+                                view.semantic_status_filter =
+                                    match view.semantic_status_filter.as_deref() {
+                                        None => Some("pending".to_owned()),
+                                        Some("pending") => Some("done".to_owned()),
+                                        Some("done") => Some("failed".to_owned()),
+                                        Some("failed") => None,
+                                        _ => None,
+                                    };
                                 view.refresh_semantic_items(cx);
                             })),
                     )
@@ -3022,33 +3232,32 @@ impl MemelithView {
                             ),
                     )
                     .when(!self.semantic_selected_items.is_empty(), |div| {
-                        div
-                            .child(
-                                glass_pill("semantic-batch-clear")
-                                    .child(format!("取消选择 ({})", self.semantic_selected_items.len()))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.semantic_selected_items.clear();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                glass_pill("semantic-batch-sticker")
-                                    .child("批量→Sticker")
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(0xffffff))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.batch_resolve_semantic_items(ImageType::Sticker, cx);
-                                    })),
-                            )
-                            .child(
-                                glass_pill("semantic-batch-illustration")
-                                    .child("批量→插画")
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(0xffffff))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.batch_resolve_semantic_items(ImageType::Illustration, cx);
-                                    })),
-                            )
+                        div.child(
+                            glass_pill("semantic-batch-clear")
+                                .child(format!("取消选择 ({})", self.semantic_selected_items.len()))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.semantic_selected_items.clear();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            glass_pill("semantic-batch-sticker")
+                                .child("批量→Sticker")
+                                .bg(rgb(ACCENT))
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.batch_resolve_semantic_items(ImageType::Sticker, cx);
+                                })),
+                        )
+                        .child(
+                            glass_pill("semantic-batch-illustration")
+                                .child("批量→插画")
+                                .bg(rgb(ACCENT))
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.batch_resolve_semantic_items(ImageType::Illustration, cx);
+                                })),
+                        )
                     }),
             )
             .child(
@@ -3104,7 +3313,11 @@ impl MemelithView {
             .into_any_element()
     }
 
-    fn render_semantic_item(&self, item: &memelith_core::ImageSemantics, cx: &mut Context<Self>) -> AnyElement {
+    fn render_semantic_item(
+        &self,
+        item: &memelith_core::ImageSemantics,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = item.content_id;
         let is_editing = self.semantic_editing == Some(id);
         let is_selected = self.semantic_selected_items.contains(&id);
@@ -3148,7 +3361,7 @@ impl MemelithView {
                                 .text_xs()
                                 .text_color(rgb(0xffffff))
                                 .child("✓")
-                        })
+                        }),
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if view.semantic_selected_items.contains(&checkbox_id) {
@@ -3192,17 +3405,12 @@ impl MemelithView {
                         .text_sm()
                         .child(item.visible_text.clone().unwrap_or_default()),
                 )
-                .children(item.reclassification_history.iter().rev().map(
-                    |record| {
-                        div().text_xs().text_color(rgba(LABEL_2)).child(format!(
-                            "{} · {} → {} · {}",
-                            record.at,
-                            record.from_category,
-                            record.to_category,
-                            record.reason
-                        ))
-                    },
-                ))
+                .children(item.reclassification_history.iter().rev().map(|record| {
+                    div().text_xs().text_color(rgba(LABEL_2)).child(format!(
+                        "{} · {} → {} · {}",
+                        record.at, record.from_category, record.to_category, record.reason
+                    ))
+                }))
                 .child(div().text_xs().text_color(rgba(LABEL_2)).child(format!(
                     "{} {} {}",
                     item.category_review_reason.as_deref().unwrap_or(""),
@@ -3225,39 +3433,35 @@ impl MemelithView {
                             ]
                             .into_iter()
                             .enumerate()
-                            .map(
-                                |(index, (kind, label))| {
-                                    glass_pill(SharedString::from(format!(
-                                        "semantic-type-{id}-{index}"
-                                    )))
-                                    .child(label)
-                                    .when(item.image_type == kind, |button| {
-                                        button
-                                            .bg(rgb(ACCENT))
-                                            .text_color(rgb(0xffffff))
-                                    })
-                                    .when(!is_editing, |button| {
-                                        button.on_click(cx.listener(move |view, _, _, cx| {
-                                            if let Some(database) = view.database.clone() {
-                                                let result = database
-                                                    .lock()
-                                                    .map_err(|_| "数据库锁已损坏".to_owned())
-                                                    .and_then(|mut database| {
-                                                        database
-                                                            .resolve_image_review(id, kind)
-                                                            .map_err(|e| e.to_string())
-                                                    });
-                                                if let Err(error) = result {
-                                                    view.notice = Some(Notice::Error(error));
-                                                }
-                                                view.refresh_semantic_items(cx);
-                                                view.schedule_semantic_rebuild(cx);
-                                                cx.notify();
+                            .map(|(index, (kind, label))| {
+                                glass_pill(SharedString::from(format!(
+                                    "semantic-type-{id}-{index}"
+                                )))
+                                .child(label)
+                                .when(item.image_type == kind, |button| {
+                                    button.bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+                                })
+                                .when(!is_editing, |button| {
+                                    button.on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(database) = view.database.clone() {
+                                            let result = database
+                                                .lock()
+                                                .map_err(|_| "数据库锁已损坏".to_owned())
+                                                .and_then(|mut database| {
+                                                    database
+                                                        .resolve_image_review(id, kind)
+                                                        .map_err(|e| e.to_string())
+                                                });
+                                            if let Err(error) = result {
+                                                view.notice = Some(Notice::Error(error));
                                             }
-                                        }))
-                                    })
-                                },
-                            ),
+                                            view.refresh_semantic_items(cx);
+                                            view.schedule_semantic_rebuild(cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                })
+                            }),
                         )
                         .child(
                             glass_pill(SharedString::from(format!("semantic-edit-{id}")))
@@ -3299,7 +3503,7 @@ impl MemelithView {
                             .flex_col()
                             .gap_1()
                             .child(div().text_xs().text_color(rgba(LABEL_2)).child("Caption"))
-                            .child(self.semantic_caption_input.clone())
+                            .child(self.semantic_caption_input.clone()),
                     )
                     .child(
                         div()
@@ -3307,7 +3511,7 @@ impl MemelithView {
                             .flex_col()
                             .gap_1()
                             .child(div().text_xs().text_color(rgba(LABEL_2)).child("Tags"))
-                            .child(self.semantic_tags_input.clone())
+                            .child(self.semantic_tags_input.clone()),
                     )
                     .child(
                         div()
@@ -3315,7 +3519,7 @@ impl MemelithView {
                             .flex_col()
                             .gap_1()
                             .child(div().text_xs().text_color(rgba(LABEL_2)).child("OCR Text"))
-                            .child(self.semantic_ocr_input.clone())
+                            .child(self.semantic_ocr_input.clone()),
                     )
                     .child(
                         div()
@@ -3332,19 +3536,21 @@ impl MemelithView {
                                     ]
                                     .into_iter()
                                     .enumerate()
-                                    .map(|(index, (kind, label))| {
-                                        glass_pill(("semantic-edit-type", index))
-                                            .child(label)
-                                            .when(self.semantic_edit_type == kind, |button| {
-                                                button.bg(rgb(ACCENT)).text_color(rgb(0xffffff))
-                                            })
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.semantic_edit_type = kind;
-                                                cx.notify();
-                                            }))
-                                    }),
+                                    .map(
+                                        |(index, (kind, label))| {
+                                            glass_pill(("semantic-edit-type", index))
+                                                .child(label)
+                                                .when(self.semantic_edit_type == kind, |button| {
+                                                    button.bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+                                                })
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.semantic_edit_type = kind;
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    ),
                                 ),
-                            )
+                            ),
                     )
                     .child(
                         div()
@@ -3352,7 +3558,7 @@ impl MemelithView {
                             .flex_col()
                             .gap_1()
                             .child(div().text_xs().text_color(rgba(LABEL_2)).child("审查备注"))
-                            .child(self.semantic_review_input.clone())
+                            .child(self.semantic_review_input.clone()),
                     )
                     .child(
                         div()
@@ -4109,7 +4315,7 @@ impl MemelithView {
     }
 
     fn render_onboarding(&self, cx: &mut Context<Self>) -> AnyElement {
-        let button_label = if self.opening_storage {
+        let button_label = if self.opening_storage.is_some() {
             "正在打开…"
         } else {
             "选择存储位置"
@@ -4164,12 +4370,91 @@ impl MemelithView {
                         .when_some(self.notice.as_ref(), |element, notice| {
                             element.child(render_notice(notice))
                         })
+                        .when_some(self.opening_storage, |element, phase| {
+                            element.child(self.render_storage_open_progress(phase))
+                        })
                         .child(
                             primary_pill("choose-storage-onboarding")
-                                .on_click(cx.listener(Self::choose_storage))
+                                .when(self.opening_storage.is_some(), |button| {
+                                    button.opacity(0.55).cursor_default()
+                                })
+                                .when(self.opening_storage.is_none(), |button| {
+                                    button.on_click(cx.listener(Self::choose_storage))
+                                })
                                 .child(button_label),
                         ),
                 ),
+            )
+            .into_any_element()
+    }
+
+    fn render_storage_open_progress(&self, phase: StorageOpenPhase) -> AnyElement {
+        let fraction = phase.fraction();
+        let elapsed_seconds = self
+            .storage_open_started
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or_default();
+        let elapsed = if elapsed_seconds < 60 {
+            format!("{elapsed_seconds} 秒")
+        } else {
+            format!("{} 分 {:02} 秒", elapsed_seconds / 60, elapsed_seconds % 60)
+        };
+        div()
+            .w_full()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgba(EDGE_DARK))
+            .bg(rgba(0x3c3c430a))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(phase.status()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgba(LABEL_3))
+                            .child(format!(
+                                "{}% · 已用 {elapsed}",
+                                (fraction * 100.).round() as u32
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgba(0x3c3c4314))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(fraction))
+                            .rounded_full()
+                            .bg(rgb(ACCENT)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .line_height(px(18.))
+                    .text_color(rgba(LABEL_2))
+                    .child(phase.detail()),
             )
             .into_any_element()
     }
@@ -5859,54 +6144,57 @@ impl MemelithView {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "未选择".to_owned());
-        let storage_section = div().flex().flex_col().child(section_header("存储")).child(
-            glass_group().child(
-                group_row()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+        let storage_busy = self.analyzing_images
+            || self.detecting_characters
+            || self.collecting
+            || self.opening_storage.is_some();
+        let storage_section =
+            div()
+                .flex()
+                .flex_col()
+                .child(section_header("存储"))
+                .child(
+                    glass_group().child(
+                        group_row()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("存储位置"),
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("存储位置"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgba(LABEL_2))
+                                            .truncate()
+                                            .child(storage),
+                                    )
+                                    .child(div().text_xs().text_color(rgba(LABEL_3)).child(
+                                        "更换位置会打开另一个资料库，不会自动迁移当前数据。",
+                                    )),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(LABEL_2))
-                                    .truncate()
-                                    .child(storage),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(LABEL_3))
-                                    .child("更换位置会打开另一个资料库，不会自动迁移当前数据。"),
+                                glass_pill("change-storage")
+                                    .when(storage_busy, |button| {
+                                        button.opacity(0.45).cursor_default().tab_stop(false)
+                                    })
+                                    .when(!storage_busy, |button| {
+                                        button.on_click(cx.listener(Self::choose_storage))
+                                    })
+                                    .child("更换位置"),
                             ),
-                    )
-                    .child(
-                        glass_pill("change-storage")
-                            .when(
-                                self.analyzing_images
-                                    || self.detecting_characters
-                                    || self.collecting,
-                                |button| button.opacity(0.45).cursor_default().tab_stop(false),
-                            )
-                            .when(
-                                !self.analyzing_images
-                                    && !self.detecting_characters
-                                    && !self.collecting,
-                                |button| button.on_click(cx.listener(Self::choose_storage)),
-                            )
-                            .child("更换位置"),
                     ),
-            ),
-        );
+                )
+                .when_some(self.opening_storage, |element, phase| {
+                    element.child(self.render_storage_open_progress(phase))
+                });
         let telegram_section = div()
             .flex()
             .flex_col()
@@ -6248,9 +6536,19 @@ fn open_waifu_sensor(storage_root: &Path, model_path: &Path) -> waifu_sensor::Re
     WaifuSensor::open(connection, &bundle, tagger).map(|(sensor, _)| sensor)
 }
 
-fn open_library(storage_root: &Path, model_directory: &Path) -> Result<OpenedLibrary, UiError> {
+fn open_library(
+    storage_root: &Path,
+    model_directory: &Path,
+    mut progress: impl FnMut(StorageOpenPhase),
+) -> Result<OpenedLibrary, UiError> {
+    progress(StorageOpenPhase::LoadingModel);
     let model = ClipModel::load(model_directory, ExecutionPolicy::Auto)?;
-    let database = Arc::new(Mutex::new(MemeDatabase::open(storage_root, model)?));
+    let database = Arc::new(Mutex::new(MemeDatabase::open_with_progress(
+        storage_root,
+        model,
+        |stage| progress(stage.into()),
+    )?));
+    progress(StorageOpenPhase::LoadingLibrary);
     let mut database_guard = database
         .lock()
         .map_err(|_| memelith_core::Error::InvalidDatabase("database lock poisoned".to_owned()))?;

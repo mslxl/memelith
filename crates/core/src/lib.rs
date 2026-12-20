@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
 mod database;
+mod database_connection;
+mod database_maintenance;
 mod embedding;
 mod error;
 mod model;
 pub mod semantic;
 
 pub use database::{
-    COLLECTOR_DUPLICATE_MAX_COSINE_DISTANCE, MemeDatabase, SEMANTIC_MIN_SIMILARITY,
+    COLLECTOR_DUPLICATE_MAX_COSINE_DISTANCE, DatabaseOpenStage, MemeDatabase,
+    SEMANTIC_MIN_SIMILARITY,
 };
 pub use embedding::{EmbeddingProvider, EmbeddingProviderError};
 pub use error::{Error, Result};

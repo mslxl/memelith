@@ -59,6 +59,28 @@ from the saved partial file. The exact sources and checksums are documented in
    collections. Configure the optional Telegram Bot and storage root in
    **Settings**.
 
+### Database protection and recovery copies
+
+A detected SQLite corruption error suspends further database access until the
+library is repaired and reopened. Unreferenced media and unfinished staged
+imports are moved into `.quarantine` under the storage root, preserving their
+relative paths. Quarantined files are retained for 30 days.
+
+Standalone SQLite snapshots are stored in `.backups` under the same storage
+root. A snapshot is made before opening an existing library and before
+a normal close if data changed. While the app is running, changed databases
+are backed up every 15 minutes.
+Rotation keeps the eight most recent snapshots plus one snapshot from each of
+the seven most recent days with backups. Failed backups do not replace the
+existing snapshots.
+
+SQLite uses WAL when the storage supports it. Filesystems that reject WAL, such
+as an SMB mount, fall back to `DELETE` journaling.
+
+Snapshots contain the SQLite database, including text and metadata; media
+files remain separate. Keep the media directory and relevant quarantined files
+when preserving a library for recovery.
+
 ## Development
 
 This is a Rust workspace. When `flake.nix` is available, enter the development
